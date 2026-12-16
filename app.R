@@ -70,34 +70,43 @@ throw_dist <- function(log) {
 # pages when the screen is off.
 gps_js <- "
 (function() {
-  var watchId = null, wakeLock = null;
+  var watchId = null, wakeLock = null, lastFix = 0, poller = null;
+  var opts = {enableHighAccuracy: true, maximumAge: 5000, timeout: 20000};
   function send(p) {
+    lastFix = Date.now();
     Shiny.setInputValue('gps', {lat: p.coords.latitude, lng: p.coords.longitude,
                                 acc: p.coords.accuracy, t: p.timestamp}, {priority: 'event'});
   }
-  function fail(e) { Shiny.setInputValue('gps_error', e.message || 'GPS error', {priority: 'event'}); }
+  // code 1 = permission denied, 2 = position unavailable, 3 = timeout
+  function fail(e) {
+    Shiny.setInputValue('gps_error', {code: e.code || 0, msg: e.message || 'GPS error'},
+                        {priority: 'event'});
+  }
   async function lock() {
     try {
       if ('wakeLock' in navigator && document.visibilityState === 'visible')
         wakeLock = await navigator.wakeLock.request('screen');
     } catch (e) {}
   }
-  function start() {
-    if (!('geolocation' in navigator)) { fail({message: 'GPS not supported by this browser'}); return; }
-    if (watchId === null)
-      watchId = navigator.geolocation.watchPosition(send, fail,
-        {enableHighAccuracy: true, maximumAge: 3000, timeout: 30000});
+  function start(restart) {
+    if (!('geolocation' in navigator)) { fail({code: 2, message: 'GPS not supported by this browser'}); return; }
+    if (!window.isSecureContext) { fail({code: 2, message: 'GPS needs an https:// address'}); return; }
+    if (restart && watchId !== null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+    // a one-off request first: on some phones this is what shows the permission prompt
+    navigator.geolocation.getCurrentPosition(send, fail, opts);
+    if (watchId === null) watchId = navigator.geolocation.watchPosition(send, fail, opts);
+    // if the watch stalls (happens on some phones), ask again every 15 s
+    if (poller === null) poller = setInterval(function() {
+      if (Date.now() - lastFix > 15000) navigator.geolocation.getCurrentPosition(send, fail, opts);
+    }, 15000);
     lock();
   }
+  window.bosselnStartGPS = start;
   document.addEventListener('visibilitychange', function() {
-    if (document.visibilityState === 'visible' && watchId !== null) lock();
+    // phones often stop the GPS watch while the screen is off: restart it on return
+    if (document.visibilityState === 'visible' && watchId !== null) start(true);
   });
-  $(document).on('click', '#start, #gps_retry', function() {
-    if (this.id === 'gps_retry' && watchId !== null) {
-      navigator.geolocation.clearWatch(watchId); watchId = null;
-    }
-    start();
-  });
+  $(document).on('click', '#start, .gps-btn', function() { start(this.id !== 'start'); });
 
   // ---- Save the game in the browser (localStorage) ----
   var handlersAdded = false;
@@ -294,27 +303,41 @@ server <- function(input, output, session) {
   # ---- GPS -----------------------------------------------------------------
   observeEvent(input$gps, {
     g <- input$gps
+    g$received <- Sys.time()
     rv$pos <- g
     rv$gps_error <- NULL
-    if (!rv$started || g$acc > 50) return()  # ignore poor fixes for the route
+    if (!rv$started || g$acc > 100) return()  # very rough fixes are not used for the route
     tr <- rv$track
     n <- nrow(tr)
     # only store a new route point after moving > 5 m (filters GPS jitter)
-    if (n == 0 || geo_dist(tr$lat[n], tr$lng[n], g$lat, g$lng) > 5)
+    if (n == 0 || geo_dist(tr$lat[n], tr$lng[n], g$lat, g$lng) > max(5, g$acc / 4))
       rv$track <- rbind(tr, data.frame(lat = g$lat, lng = g$lng, time = Sys.time()))
   })
-  observeEvent(input$gps_error, rv$gps_error <- input$gps_error)
+  observeEvent(input$gps_error, {
+    e <- input$gps_error
+    # a timeout while fixes are still coming in is harmless: don't show it
+    fresh <- !is.null(rv$pos) && difftime(Sys.time(), rv$pos$received, units = "secs") < 30
+    if (isTRUE(e$code == 3) && fresh) return()
+    rv$gps_error <- e
+  })
 
   output$gps_status <- renderUI({
-    if (!is.null(rv$gps_error))
-      return(div(class = "gps bad", "\U0001F4CD GPS: ", rv$gps_error, " ",
-                 actionLink("gps_retry", "retry")))
+    btn <- function(label) tags$button(type = "button", class = "btn btn-default btn-sm gps-btn", label)
+    e <- rv$gps_error
+    if (!is.null(e)) {
+      msg <- switch(as.character(e$code),
+        "1" = "Location is blocked for this page. Allow location for this site in your browser (lock icon next to the address, or phone Settings \u2192 Privacy \u2192 Location for your browser), then tap the button.",
+        "3" = "No GPS fix yet. Go outside, then tap the button.",
+        paste("GPS problem:", e$msg))
+      return(div(class = "gps bad", "\U0001F4CD ", msg, br(), btn("Enable GPS")))
+    }
     g <- rv$pos
-    if (is.null(g)) return(div(class = "gps", "\U0001F4CD Waiting for GPS\u2026"))
+    if (is.null(g)) return(div(class = "gps", "\U0001F4CD GPS is off. ", btn("Enable GPS")))
     tr <- rv$track
     len <- if (nrow(tr) > 1) sum(geo_dist(head(tr$lat, -1), head(tr$lng, -1), tr$lat[-1], tr$lng[-1])) else 0
-    div(class = "gps", sprintf("\U0001F4CD GPS \u00B1%d m \u00B7 route %.2f km \u00B7 keep this page open",
-                               round(g$acc), len / 1000))
+    weak <- if (g$acc > 100) " (weak signal)" else ""
+    div(class = "gps", sprintf("\U0001F4CD GPS on \u00B1%d m%s \u00B7 route %.2f km \u00B7 keep this page open",
+                               round(g$acc), weak, len / 1000))
   })
 
   # ---- Map (OpenStreetMap tiles) ---------------------------------------------
@@ -392,7 +415,8 @@ server <- function(input, output, session) {
   add_throw <- function(team) {
     player <- next_player(team)
     g <- rv$pos
-    fresh <- !is.null(g) && g$acc <= 100
+    # pin at the latest position if it is less than 2 minutes old (any accuracy)
+    fresh <- !is.null(g) && difftime(Sys.time(), g$received, units = "secs") < 120
     rv$log <- rbind(rv$log, data.frame(team = team, player = player,
                                        lat = if (fresh) g$lat else NA_real_,
                                        lng = if (fresh) g$lng else NA_real_,
