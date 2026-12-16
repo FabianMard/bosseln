@@ -29,7 +29,6 @@ textarea, input { font-size: 16px !important; }  /* prevents iOS zoom on focus *
 .schnaps { text-align: center; padding: 10px 0; }
 .schnaps .big { font-size: 2.6em; font-weight: 900; color: #e67e00; letter-spacing: 2px; animation: wobble .6s ease-in-out 3; }
 .schnaps .glass { font-size: 4em; }
-.schnaps .who { font-size: 1.4em; margin-top: 10px; }
 @keyframes wobble { 0%,100% { transform: rotate(0); } 25% { transform: rotate(-6deg) scale(1.1); } 75% { transform: rotate(6deg) scale(1.1); } }
 .gps { text-align: center; font-size: 0.85em; color: #555; margin: 0 0 8px; }
 .gps.bad { color: #c02323; font-weight: 600; }
@@ -497,12 +496,10 @@ server <- function(input, output, session) {
 
   schnaps <- function() {
     rv$schnaps <- rv$schnaps + 1
-    who <- "EVERYONE drinks!"
     showModal(modalDialog(
       div(class = "schnaps",
           div(class = "glass", "\U0001F943"),
-          div(class = "big", "SCHNAPS!"),
-          div(class = "who", who)),
+          div(class = "big", "SCHNAPS!")),
       footer = actionButton("prost", "Prost! \U0001F37B", class = "btn-warning btn-lg", width = "100%"),
       easyClose = TRUE, size = "s"
     ))
