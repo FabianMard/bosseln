@@ -43,6 +43,26 @@ textarea, input { font-size: 16px !important; }  /* prevents iOS zoom on focus *
 .nav-pills > li.active > a, .nav-pills > li.active > a:hover, .nav-pills > li.active > a:focus { background: #333; color: #fff; }
 .stats h4 { font-weight: 700; margin: 16px 0 6px; }
 .stats table { width: 100%; background: #fff; }
+.finish-btn { width: 100%; margin-top: 10px; padding: 12px; border-radius: 10px; font-weight: 600; }
+.report h4 { font-weight: 700; margin: 16px 0 6px; }
+.rep-head { text-align: center; margin: 4px 0 10px; }
+.rep-head h2 { margin: 2px 0; font-weight: 800; font-size: 1.7em; }
+.rep-head p, .rep-head small { color: #666; margin: 0; }
+.tboxes { display: flex; gap: 8px; margin-bottom: 10px; }
+.tbox { flex: 1; border-radius: 10px; padding: 8px 10px; font-size: .9em; }
+.tbox b { font-size: 1.4em; display: block; }
+.tbox.red { background: #FCEBEB; color: #791F1F; } .tbox.blue { background: #E6F1FB; color: #0C447C; }
+.kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.kpi { background: #fff; border: 1px solid #e5e5e5; border-radius: 10px; padding: 6px 4px; text-align: center; font-size: .8em; color: #666; }
+.kpi b { display: block; font-size: 1.35em; color: #222; }
+.awards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.award { background: #fff; border: 1px solid #e5e5e5; border-radius: 10px; padding: 8px 10px; font-size: .85em; color: #666; }
+.award b { display: block; font-size: 1.15em; color: #222; }
+.report table { width: 100%; background: #fff; }
+@media print {
+  .nav-pills, .no-print, .shiny-notification, .leaflet-control-zoom { display: none !important; }
+  body { background: #fff; }
+}
 .modal-dialog { margin: 15vh 12px; } @media (min-width: 600px) { .modal-dialog { margin: 15vh auto; } }
 "
 
@@ -108,6 +128,13 @@ gps_js <- "
   });
   $(document).on('click', '#start, .gps-btn', function() { start(this.id !== 'start'); });
 
+  // ---- Share the report (phone share sheet, else copy to clipboard) ----
+  window.bosselnShare = function() {
+    var t = document.getElementById('report_text').dataset.text;
+    if (navigator.share) navigator.share({title: 'Bo\u00DFeln report', text: t}).catch(function() {});
+    else if (navigator.clipboard) navigator.clipboard.writeText(t).then(function() { alert('Report copied'); });
+  };
+
   // ---- Save the game in the browser (localStorage) ----
   var handlersAdded = false;
   $(document).on('shiny:connected', function() {
@@ -164,8 +191,10 @@ server <- function(input, output, session) {
                      lng = numeric(), time = as.POSIXct(character()), stringsAsFactors = FALSE),
     track = data.frame(lat = numeric(), lng = numeric(), time = as.POSIXct(character())),
     pos = NULL, gps_error = NULL, centered = FALSE, ready = FALSE,
-    ptr = list(red = 1, blue = 1)
+    ptr = list(red = 1, blue = 1), finished = FALSE, schnaps = 0
   )
+  team_dark <- c(red = "#791F1F", blue = "#0C447C")
+  team_name <- function(tm) if (tm == "red") "Team Red" else "Team Blue"
   team_col <- c(red = "#d62828", blue = "#1d4ed8")
 
   n_throws <- function(team) sum(rv$log$team == team)
@@ -207,7 +236,8 @@ server <- function(input, output, session) {
           div(class = "row-btns",
               actionButton("undo", "\u21A9 Undo"),
               actionButton("edit_players", "\U0001F465 Players"),
-            actionButton("reset", "New game"))
+            actionButton("reset", "New game")),
+          actionButton("finish", "\U0001F3C1 Finish game", class = "finish-btn")
         ),
         tabPanel(
           "\U0001F5FA Map", value = "map",
@@ -230,12 +260,19 @@ server <- function(input, output, session) {
               tableOutput("per_player"),
               h4("All throws"),
               tableOutput("log"))
+        ),
+        tabPanel(
+          "\U0001F3C1 Report", value = "report",
+          uiOutput("report")
         )
       )
     }
   })
 
   output$now <- renderUI({
+    if (rv$finished)
+      return(div(class = "now", "\U0001F3C1 Game finished \u00B7 ",
+                 actionLink("show_report", "see report"), " \u00B7 ", actionLink("resume", "resume")))
     if (nrow(rv$log) == 0) return(div(class = "now", "Who throws first? Tap a team."))
     last <- rv$log[nrow(rv$log), ]
     div(class = "now", HTML(sprintf("Throw %d: <b style='color:%s'>%s</b> (%s)",
@@ -347,6 +384,9 @@ server <- function(input, output, session) {
   })
 
   # ---- Map (OpenStreetMap tiles) ---------------------------------------------
+  add_osm <- function(m) addTiles(m, urlTemplate = "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    attribution = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+    options = tileOptions(maxZoom = 19))
   draw_map <- function(m, tr, lg) {
     m <- clearGroup(m, "route")
     m <- clearGroup(m, "pins")
@@ -419,6 +459,10 @@ server <- function(input, output, session) {
   })
 
   add_throw <- function(team) {
+    if (rv$finished) {
+      showNotification("The game is finished. Tap \u201Cresume\u201D to keep playing.", type = "warning")
+      return()
+    }
     player <- next_player(team)
     rv$ptr[[team]] <- (rv$ptr[[team]] %% length(rv[[team]])) + 1
     g <- rv$pos
@@ -428,7 +472,10 @@ server <- function(input, output, session) {
                                        lat = if (fresh) g$lat else NA_real_,
                                        lng = if (fresh) g$lng else NA_real_,
                                        time = Sys.time(), stringsAsFactors = FALSE))
-    if (runif(1) < 1/5) schnaps(team, player)  # on average every 5th throw
+    if (runif(1) < 1/5) {  # on average every 5th throw
+      rv$schnaps <- rv$schnaps + 1
+      schnaps(team, player)
+    }
   }
 
   schnaps <- function(team, player) {
@@ -531,6 +578,8 @@ server <- function(input, output, session) {
   })
   clear_game <- function() {
     rv$ptr <- list(red = 1, blue = 1)
+    rv$finished <- FALSE
+    rv$schnaps <- 0
     rv$log <- rv$log[0, ]
     rv$track <- rv$track[0, ]
     rv$centered <- FALSE
@@ -545,7 +594,7 @@ server <- function(input, output, session) {
     removeModal()
   })
 
-  output$per_player <- renderTable({
+  player_table <- reactive({
     lg <- rv$log
     lg$dist <- throw_dist(lg)
     one <- function(tm, p) {
@@ -559,7 +608,172 @@ server <- function(input, output, session) {
     d <- do.call(rbind, c(lapply(players("red"), function(p) one("red", p)),
                           lapply(players("blue"), function(p) one("blue", p))))
     d[order(-ifelse(is.na(d$`Avg m`), -1, d$`Avg m`)), ]
+  })
+  output$per_player <- renderTable(player_table(), rownames = FALSE, na = "", digits = 0)
+  output$rank_players <- renderTable({
+    d <- player_table()
+    cbind(`#` = seq_len(nrow(d)), d)
   }, rownames = FALSE, na = "", digits = 0)
+
+  # ---- Finish game / report ---------------------------------------------------
+  observeEvent(input$finish, {
+    n <- table(factor(rv$log$team, c("red", "blue")))
+    showModal(modalDialog(
+      title = "Finish the game?",
+      sprintf("Red %d throws, Blue %d throws. Fewer throws wins.", n[["red"]], n[["blue"]]),
+      footer = tagList(modalButton("Cancel"),
+                       actionButton("finish_ok", "Finish game", class = "btn-primary")),
+      easyClose = TRUE, size = "s"
+    ))
+  })
+  observeEvent(input$finish_ok, {
+    rv$finished <- TRUE
+    removeModal()
+    updateTabsetPanel(session, "tabs", selected = "report")
+  })
+  observeEvent(input$show_report, updateTabsetPanel(session, "tabs", selected = "report"))
+  observeEvent(input$resume, rv$finished <- FALSE)
+
+  # the route updates every few metres; the report only needs it every 30 s
+  track_slow <- throttle(reactive(rv$track), 30000)
+
+  report <- reactive({
+    lg <- rv$log; tr <- track_slow()
+    lg$dist <- throw_dist(lg)
+    lg$i <- seq_len(nrow(lg))
+    n <- c(red = sum(lg$team == "red"), blue = sum(lg$team == "blue"))
+    avg <- sapply(c("red", "blue"), function(tm) {
+      d <- lg$dist[lg$team == tm & !is.na(lg$dist)]
+      if (length(d)) round(mean(d)) else NA
+    })
+    walked <- if (nrow(tr) > 1) sum(geo_dist(head(tr$lat, -1), head(tr$lng, -1), tr$lat[-1], tr$lng[-1])) else 0
+    dur <- if (nrow(lg) > 1) as.numeric(difftime(max(lg$time), min(lg$time), units = "mins")) else 0
+    m <- lg[!is.na(lg$dist), ]
+    longest <- if (nrow(m)) m[which.max(m$dist), ] else NULL
+    shortest <- if (nrow(m)) m[which.min(m$dist), ] else NULL
+    cons <- NULL  # smallest spread among players with at least 3 measured throws
+    if (nrow(m)) {
+      s <- do.call(rbind, lapply(split(m, paste(m$team, m$player)), function(x)
+        if (nrow(x) >= 3) data.frame(player = x$player[1], sd = sd(x$dist)) else NULL))
+      if (!is.null(s) && nrow(s)) cons <- s[which.min(s$sd), ]
+    }
+    # Race: metres covered by each team after its 1st, 2nd, ... throw (sum of its
+    # measured throws). Compared at equal throw counts, the higher line is ahead.
+    race <- NULL
+    lead <- NULL
+    cum <- lapply(c(red = "red", blue = "blue"), function(tm) cumsum(lg$dist[lg$team == tm & !is.na(lg$dist)]))
+    if (length(cum$red) && length(cum$blue)) {
+      race <- cum
+      k <- min(length(cum$red), length(cum$blue))
+      lead <- data.frame(throw = seq_len(k), lead = cum$red[seq_len(k)] - cum$blue[seq_len(k)])
+    }
+    comeback <- NULL  # biggest deficit the team that ended up ahead turned around
+    if (!is.null(lead)) {
+      ahead <- sign(tail(lead$lead, 1))
+      worst <- min(lead$lead * ahead)
+      if (ahead != 0 && worst < 0) comeback <- list(team = if (ahead > 0) "red" else "blue", from = round(-worst))
+    }
+    list(lg = lg, tr = tr, n = n, avg = avg, walked = walked, dur = dur, longest = longest,
+         shortest = shortest, cons = cons, race = race, lead = lead, comeback = comeback)
+  })
+
+  output$report <- renderUI({
+    r <- report()
+    n <- r$n
+    w <- if (n[["red"]] < n[["blue"]]) "red" else if (n[["blue"]] < n[["red"]]) "blue" else "draw"
+    other <- function(tm) if (tm == "red") "blue" else "red"
+    top <- if (!rv$finished) {
+      div(class = "rep-head", tags$small("Live report \u2013 tap \u201CFinish game\u201D for the final result"))
+    } else if (w == "draw") {
+      div(class = "rep-head", h2("Draw"), p(sprintf("Both teams needed %d throws", n[["red"]])))
+    } else {
+      div(class = "rep-head", tags$small("Winner"),
+          h2(style = sprintf("color:%s", team_dark[[w]]), "\U0001F3C6 ", team_name(w)),
+          p(sprintf("reached the finish in %d throws, %s needed %d", n[[w]],
+                    if (w == "red") "Blue" else "Red", n[[other(w)]])))
+    }
+    tbox <- function(tm) div(class = paste("tbox", tm), div(team_name(tm)),
+      tags$b(sprintf("%d throws", n[[tm]])),
+      div(if (is.na(r$avg[[tm]])) "\u2013" else sprintf("\u00D8 %d m per throw", r$avg[[tm]])))
+    kpi <- function(label, value) div(class = "kpi", div(label), tags$b(value))
+    dur <- if (r$dur >= 60) sprintf("%dh %02dm", as.integer(r$dur %/% 60), as.integer(round(r$dur %% 60)))
+           else sprintf("%d min", as.integer(round(r$dur)))
+    award <- function(icon, label, value) if (!is.null(value)) div(class = "award", div(icon, " ", label), tags$b(value))
+    awards <- tagList(
+      award("\U0001F680", "Throw of the day",
+            if (!is.null(r$longest)) sprintf("%s \u00B7 %d m", r$longest$player, r$longest$dist)),
+      award("\U0001F3AF", "Most consistent",
+            if (!is.null(r$cons)) sprintf("%s \u00B7 \u00B1%d m", r$cons$player, round(r$cons$sd))),
+      award("\U0001F4A7", "Ditch champion",
+            if (!is.null(r$shortest)) sprintf("%s \u00B7 %d m", r$shortest$player, r$shortest$dist)),
+      award("\U0001F4C8", "Comeback",
+            if (!is.null(r$comeback)) sprintf("%s \u00B7 from \u2212%d m",
+                                              if (r$comeback$team == "red") "Red" else "Blue", r$comeback$from)))
+    share_txt <- paste(c(
+      paste("Bo\u00DFeln", format(Sys.Date(), "%d.%m.%Y")),
+      if (rv$finished && w != "draw") sprintf("Winner: %s (%d vs %d throws)", team_name(w), n[[w]], n[[other(w)]])
+      else sprintf("Red %d throws, Blue %d throws", n[["red"]], n[["blue"]]),
+      sprintf("Walked %.1f km in %s", r$walked / 1000, dur),
+      if (!is.null(r$longest)) sprintf("Throw of the day: %s, %d m", r$longest$player, r$longest$dist),
+      if (!is.null(r$cons)) sprintf("Most consistent: %s (\u00B1%d m)", r$cons$player, round(r$cons$sd)),
+      if (!is.null(r$shortest)) sprintf("Ditch champion: %s, %d m", r$shortest$player, r$shortest$dist),
+      sprintf("Schnaps: %d\u00D7", rv$schnaps)), collapse = "\n")
+
+    div(class = "report",
+        top,
+        div(class = "tboxes", tbox("red"), tbox("blue")),
+        div(class = "kpis",
+            kpi("Walked", sprintf("%.1f km", r$walked / 1000)),
+            kpi("Duration", dur),
+            kpi("Longest", if (is.null(r$longest)) "\u2013" else sprintf("%d m", r$longest$dist)),
+            kpi("Schnaps", sprintf("%d\u00D7", rv$schnaps))),
+        h4("Route"),
+        leafletOutput("report_map", height = 260),
+        h4("Who was ahead?"),
+        tags$small("Distance covered after each throw. The higher line is ahead."),
+        if (is.null(r$race)) p(style = "color:#777", "Not enough GPS data yet.")
+        else plotOutput("lead_plot", height = 190),
+        h4("Awards"),
+        div(class = "awards", awards),
+        h4("Players"),
+        tableOutput("rank_players"),
+        div(id = "report_text", `data-text` = share_txt, style = "display:none"),
+        div(class = "row-btns no-print", style = "margin-top:14px",
+            tags$button(type = "button", class = "btn btn-default", onclick = "bosselnShare()",
+                        "\U0001F4E4 Share report"),
+            tags$button(type = "button", class = "btn btn-default", onclick = "window.print()",
+                        "\U0001F4C4 Save as PDF"))
+    )
+  })
+
+  output$report_map <- renderLeaflet({
+    r <- report()
+    lg <- r$lg
+    m <- draw_map(add_osm(leaflet()), r$tr, lg)
+    if (!is.null(r$longest)) {  # highlight the longest throw
+      i <- r$longest$i
+      j <- which(lg$team == lg$team[i] & seq_len(nrow(lg)) > i)[1]
+      m <- addPolylines(m, lng = c(lg$lng[i], lg$lng[j]), lat = c(lg$lat[i], lg$lat[j]),
+                        color = team_dark[[lg$team[i]]], weight = 6, opacity = 0.9, dashArray = "8 6",
+                        label = sprintf("Throw of the day: %s, %d m", lg$player[i], r$longest$dist))
+    }
+    lat <- c(r$tr$lat, lg$lat); lng <- c(r$tr$lng, lg$lng); ok <- !is.na(lat)
+    if (any(ok)) fitBounds(m, min(lng[ok]), min(lat[ok]), max(lng[ok]), max(lat[ok]))
+    else setView(m, lng = 10, lat = 51, zoom = 5)
+  })
+
+  output$lead_plot <- renderPlot({
+    rc <- report()$race
+    req(rc)
+    par(mar = c(3, 3.2, 0.5, 0.5), mgp = c(1.9, 0.6, 0), las = 1, cex.axis = 0.85, bty = "n")
+    xmax <- max(lengths(rc)); ymax <- max(unlist(rc)) / 1000
+    plot(NA, xlim = c(0, xmax), ylim = c(0, ymax), xlab = "Throws", ylab = "km")
+    grid(nx = NA, ny = NULL, col = "grey90", lty = 1)
+    lines(c(0, seq_along(rc$red)), c(0, rc$red) / 1000, col = "#E24B4A", lwd = 2.5)
+    lines(c(0, seq_along(rc$blue)), c(0, rc$blue) / 1000, col = "#378ADD", lwd = 2.5, lty = 2)
+    legend("topleft", c("Red", "Blue"), col = c("#E24B4A", "#378ADD"), lwd = 2.5, lty = c(1, 2),
+           bty = "n", cex = 0.85)
+  }, res = 110)
 
   # ---- Save / restore the game in the browser ----------------------------------
   observe({
@@ -568,6 +782,7 @@ server <- function(input, output, session) {
     state <- list(
       started = rv$started, red = rv$red, blue = rv$blue,
       ptr = c(rv$ptr$red, rv$ptr$blue),
+      finished = rv$finished, schnaps = rv$schnaps,
       log = list(team = lg$team, player = lg$player, lat = lg$lat, lng = lg$lng,
                  time = as.numeric(lg$time)),
       track = list(lat = tr$lat, lng = tr$lng, time = as.numeric(tr$time))
@@ -592,6 +807,8 @@ server <- function(input, output, session) {
                              stringsAsFactors = FALSE)
       if (length(s$track$lat))
         rv$track <- data.frame(lat = num(s$track$lat), lng = num(s$track$lng), time = tm(s$track$time))
+      rv$finished <- isTRUE(as.logical(s$finished))
+      rv$schnaps <- if (length(s$schnaps)) as.numeric(s$schnaps) else 0
       if (isTRUE(s$started)) {
         rv$started <- TRUE
         session$sendCustomMessage("gps_start", TRUE)  # permission already granted
