@@ -163,14 +163,18 @@ server <- function(input, output, session) {
     log = data.frame(team = character(), player = character(), lat = numeric(),
                      lng = numeric(), time = as.POSIXct(character()), stringsAsFactors = FALSE),
     track = data.frame(lat = numeric(), lng = numeric(), time = as.POSIXct(character())),
-    pos = NULL, gps_error = NULL, centered = FALSE, ready = FALSE
+    pos = NULL, gps_error = NULL, centered = FALSE, ready = FALSE,
+    ptr = list(red = 1, blue = 1)
   )
   team_col <- c(red = "#d62828", blue = "#1d4ed8")
 
   n_throws <- function(team) sum(rv$log$team == team)
+  # Throwing order: rv$ptr holds the roster position of the next thrower per team,
+  # so players can be added or removed mid-game without scrambling the order.
   next_player <- function(team) {
     p <- rv[[team]]
-    p[(n_throws(team) %% length(p)) + 1]
+    if (length(p) == 0) return(NA_character_)
+    p[((rv$ptr[[team]] - 1) %% length(p)) + 1]
   }
 
   output$main <- renderUI({
@@ -202,7 +206,8 @@ server <- function(input, output, session) {
           uiOutput("gps_status"),
           div(class = "row-btns",
               actionButton("undo", "\u21A9 Undo"),
-              actionButton("reset", "New game"))
+              actionButton("edit_players", "\U0001F465 Players"),
+            actionButton("reset", "New game"))
         ),
         tabPanel(
           "\U0001F5FA Map", value = "map",
@@ -273,6 +278,7 @@ server <- function(input, output, session) {
     if (runif(1) < 0.5) { tmp <- a; a <- b; b <- tmp }  # random team gets the extra player
     rv$red <- a
     rv$blue <- b
+    rv$ptr <- list(red = 1, blue = 1)
     TRUE
   }
 
@@ -414,6 +420,7 @@ server <- function(input, output, session) {
 
   add_throw <- function(team) {
     player <- next_player(team)
+    rv$ptr[[team]] <- (rv$ptr[[team]] %% length(rv[[team]])) + 1
     g <- rv$pos
     # pin at the latest position if it is less than 2 minutes old (any accuracy)
     fresh <- !is.null(g) && difftime(Sys.time(), g$received, units = "secs") < 120
@@ -440,7 +447,76 @@ server <- function(input, output, session) {
   observeEvent(input$throw_blue, add_throw("blue"))
 
   observeEvent(input$undo, {
-    if (nrow(rv$log) > 0) rv$log <- rv$log[-nrow(rv$log), , drop = FALSE]
+    n <- nrow(rv$log)
+    if (n == 0) return()
+    last <- rv$log[n, ]
+    i <- match(last$player, rv[[last$team]])
+    if (!is.na(i)) rv$ptr[[last$team]] <- i  # that player is up again
+    rv$log <- rv$log[-n, , drop = FALSE]
+  })
+
+  # ---- Add / remove players during the game ----------------------------------
+  observeEvent(input$edit_players, {
+    showModal(modalDialog(
+      title = "Players",
+      uiOutput("edit_players_ui"),
+      textInput("new_player", NULL, placeholder = "New player name", width = "100%"),
+      div(class = "row-btns",
+          actionButton("add_red", "+ Team Red", class = "btn-team btn-red",
+                       style = "min-height:0; font-size:1em; padding:10px"),
+          actionButton("add_blue", "+ Team Blue", class = "btn-team btn-blue",
+                       style = "min-height:0; font-size:1em; padding:10px")),
+      footer = modalButton("Done"), easyClose = TRUE, size = "s"
+    ))
+  })
+
+  output$edit_players_ui <- renderUI({
+    col <- function(team, name) {
+      nxt <- next_player(team)
+      div(style = sprintf("flex:1; border-top:4px solid %s;", team_col[[team]]),
+          tags$b(style = sprintf("color:%s", team_col[[team]]), name),
+          lapply(rv[[team]], function(pl) {
+            js <- sprintf("Shiny.setInputValue('remove_player', %s, {priority: 'event'})",
+                          jsonlite::toJSON(list(team = team, name = pl), auto_unbox = TRUE))
+            div(style = "display:flex; align-items:center; justify-content:space-between; padding:4px 0; border-bottom:1px solid #eee;",
+                span(if (identical(pl, nxt)) tags$b(pl, " \u25C0") else pl),
+                tags$button(type = "button", class = "btn btn-default btn-xs", onclick = js,
+                            title = paste("Remove", pl), "\u2715"))
+          }))
+    }
+    div(class = "teams-box", style = "border:none; padding:0;",
+        col("red", "Team Red"), col("blue", "Team Blue"))
+  })
+
+  add_player <- function(team) {
+    nm <- trimws(input$new_player)
+    if (nm == "") return()
+    if (nm %in% c(rv$red, rv$blue)) {
+      showNotification(sprintf("%s is already playing.", nm), type = "warning")
+      return()
+    }
+    rv[[team]] <- c(rv[[team]], nm)  # joins at the end of the throwing order
+    updateTextInput(session, "new_player", value = "")
+  }
+  observeEvent(input$add_red, add_player("red"))
+  observeEvent(input$add_blue, add_player("blue"))
+
+  observeEvent(input$remove_player, {
+    team <- input$remove_player$team
+    nm <- input$remove_player$name
+    roster <- rv[[team]]
+    i <- match(nm, roster)
+    if (is.na(i)) return()
+    if (length(roster) == 1) {
+      showNotification("A team needs at least one player.", type = "warning")
+      return()
+    }
+    ptr <- rv$ptr[[team]]
+    rv[[team]] <- roster[-i]
+    # keep the same person up next (or the one after a removed next thrower)
+    if (i < ptr) ptr <- ptr - 1
+    if (ptr > length(roster) - 1) ptr <- 1
+    rv$ptr[[team]] <- ptr
   })
 
   observeEvent(input$reset, {
@@ -454,6 +530,7 @@ server <- function(input, output, session) {
     ))
   })
   clear_game <- function() {
+    rv$ptr <- list(red = 1, blue = 1)
     rv$log <- rv$log[0, ]
     rv$track <- rv$track[0, ]
     rv$centered <- FALSE
@@ -478,8 +555,9 @@ server <- function(input, output, session) {
                  `Avg m` = if (length(d)) round(mean(d)) else NA,
                  `Best m` = if (length(d)) max(d) else NA, check.names = FALSE)
     }
-    d <- do.call(rbind, c(lapply(rv$red, function(p) one("red", p)),
-                          lapply(rv$blue, function(p) one("blue", p))))
+    players <- function(tm) unique(c(rv[[tm]], lg$player[lg$team == tm]))
+    d <- do.call(rbind, c(lapply(players("red"), function(p) one("red", p)),
+                          lapply(players("blue"), function(p) one("blue", p))))
     d[order(-ifelse(is.na(d$`Avg m`), -1, d$`Avg m`)), ]
   }, rownames = FALSE, na = "", digits = 0)
 
@@ -489,6 +567,7 @@ server <- function(input, output, session) {
     lg <- rv$log; tr <- rv$track
     state <- list(
       started = rv$started, red = rv$red, blue = rv$blue,
+      ptr = c(rv$ptr$red, rv$ptr$blue),
       log = list(team = lg$team, player = lg$player, lat = lg$lat, lng = lg$lng,
                  time = as.numeric(lg$time)),
       track = list(lat = tr$lat, lng = tr$lng, time = as.numeric(tr$time))
@@ -504,6 +583,9 @@ server <- function(input, output, session) {
       tm <- function(x) as.POSIXct(num(x), origin = "1970-01-01")
       rv$red <- as.character(s$red)
       rv$blue <- as.character(s$blue)
+      rv$ptr <- if (length(s$ptr) == 2) list(red = s$ptr[1], blue = s$ptr[2]) else
+        list(red = sum(s$log$team == "red") %% length(rv$red) + 1,
+             blue = sum(s$log$team == "blue") %% length(rv$blue) + 1)
       if (length(s$log$team))
         rv$log <- data.frame(team = as.character(s$log$team), player = as.character(s$log$player),
                              lat = num(s$log$lat), lng = num(s$log$lng), time = tm(s$log$time),
