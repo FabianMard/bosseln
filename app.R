@@ -191,7 +191,7 @@ server <- function(input, output, session) {
                      lng = numeric(), time = as.POSIXct(character()), stringsAsFactors = FALSE),
     track = data.frame(lat = numeric(), lng = numeric(), time = as.POSIXct(character())),
     pos = NULL, gps_error = NULL, centered = FALSE, ready = FALSE,
-    ptr = list(red = 1, blue = 1), finished = FALSE, schnaps = 0
+    ptr = list(red = 1, blue = 1), finished = FALSE, schnaps = 0, schnaps_every = 5
   )
   team_dark <- c(red = "#791F1F", blue = "#0C447C")
   team_name <- function(tm) if (tm == "red") "Team Red" else "Team Blue"
@@ -236,8 +236,12 @@ server <- function(input, output, session) {
           div(class = "row-btns",
               actionButton("undo", "\u21A9 Undo"),
               actionButton("edit_players", "\U0001F465 Players"),
-            actionButton("reset", "New game")),
-          actionButton("finish", "\U0001F3C1 Finish game", class = "finish-btn")
+              actionButton("settings", "⚙️", title = "Settings", style = "flex:0 0 52px"),
+              actionButton("reset", "New game")),
+          div(class = "row-btns", style = "margin-top:10px",
+              actionButton("schnaps_now", "\U0001F943 Schnaps!", class = "finish-btn",
+                           style = "margin-top:0; background:#fff4e5; border-color:#f0c080"),
+              actionButton("finish", "\U0001F3C1 Finish game", class = "finish-btn", style = "margin-top:0"))
         ),
         tabPanel(
           "\U0001F5FA Map", value = "map",
@@ -472,13 +476,27 @@ server <- function(input, output, session) {
                                        lat = if (fresh) g$lat else NA_real_,
                                        lng = if (fresh) g$lng else NA_real_,
                                        time = Sys.time(), stringsAsFactors = FALSE))
-    if (runif(1) < 1/5) {  # on average every 5th throw
-      rv$schnaps <- rv$schnaps + 1
-      schnaps(team, player)
-    }
+    # random SCHNAPS: on average every `schnaps_every` throws (0 = only manual)
+    if (rv$schnaps_every > 0 && runif(1) < 1 / rv$schnaps_every) schnaps()
   }
 
-  schnaps <- function(team, player) {
+  # Manual SCHNAPS button
+  observeEvent(input$schnaps_now, schnaps())
+
+  # Settings
+  observeEvent(input$settings, {
+    showModal(modalDialog(
+      title = "Settings",
+      sliderInput("schnaps_every", "Random SCHNAPS on average every … throws",
+                  min = 0, max = 20, step = 1, value = rv$schnaps_every, width = "100%"),
+      tags$small(style = "color:#666", "0 = no random SCHNAPS, only the manual button."),
+      footer = modalButton("Done"), easyClose = TRUE, size = "s"
+    ))
+  })
+  observeEvent(input$schnaps_every, rv$schnaps_every <- input$schnaps_every)
+
+  schnaps <- function() {
+    rv$schnaps <- rv$schnaps + 1
     who <- "EVERYONE drinks!"
     showModal(modalDialog(
       div(class = "schnaps",
@@ -782,7 +800,7 @@ server <- function(input, output, session) {
     state <- list(
       started = rv$started, red = rv$red, blue = rv$blue,
       ptr = c(rv$ptr$red, rv$ptr$blue),
-      finished = rv$finished, schnaps = rv$schnaps,
+      finished = rv$finished, schnaps = rv$schnaps, schnaps_every = rv$schnaps_every,
       log = list(team = lg$team, player = lg$player, lat = lg$lat, lng = lg$lng,
                  time = as.numeric(lg$time)),
       track = list(lat = tr$lat, lng = tr$lng, time = as.numeric(tr$time))
@@ -809,6 +827,7 @@ server <- function(input, output, session) {
         rv$track <- data.frame(lat = num(s$track$lat), lng = num(s$track$lng), time = tm(s$track$time))
       rv$finished <- isTRUE(as.logical(s$finished))
       rv$schnaps <- if (length(s$schnaps)) as.numeric(s$schnaps) else 0
+      if (length(s$schnaps_every)) rv$schnaps_every <- as.numeric(s$schnaps_every)
       if (isTRUE(s$started)) {
         rv$started <- TRUE
         session$sendCustomMessage("gps_start", TRUE)  # permission already granted
